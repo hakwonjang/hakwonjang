@@ -1,0 +1,342 @@
+/**
+ * 학원장앱 — 학원 서버 (구매 학원의 구글 시트에 붙여 넣는 코드)
+ * 이 코드는 구매한 학원 1곳에서만 사용할 수 있습니다. 복제·재배포·재판매 금지.
+ * 정품 인증을 지우거나 우회하는 수정은 이용약관 위반이며, 수정으로 생긴 문제는 구매 학원 책임입니다.
+ */
+const LICENSE_API = 'https://script.google.com/macros/s/AKfycbysGRDODPtVOoHC0NYgt7kaNacwFkucriV1pfUiuvpZAWw-IKS-W-MLfRBzWlSoCFDJIg/exec';   // 판매자 라이선스 서버 (수정하지 마세요)
+const SHEET_ID = '';   // 시트와 따로 만든 스크립트일 때만 학원 구글 시트 ID를 넣어요 (시트에서 확장 프로그램으로 열었으면 비워 두세요)
+const APP = '학원장앱';
+const SHEETS = {
+  '수강생': ['이름', '휴대폰', '수업', '요일', '시간', '시작일', '종료일', '구분', '메모'],
+  '결석': ['접수 일시', '이름', '휴대폰', '수업', '결석일', '사유', '확인'],
+  '공지': ['번호', '일시', '제목', '내용', '대상'],
+  '설정': ['항목', '값', '설명'],
+  '기록': ['일시', '기기', '작업', '내용'],
+  '버전': ['일시', '기기', '설정 (여러 칸에 나눠 저장)'],
+  '앱설정': ['앱 화면 설정 (관리 화면에서만 고치세요. 직접 수정 금지)']
+};
+const CHUNK = 40000, MAX_CFG = 1500000, KEEP_VER = 10;
+const SET_HELP = {
+  adminHash: '관리자 비밀번호 (지우면 다음 접속 때 새로 정함)',
+  devices: '관리 화면 등록 기기 (지우면 다음 접속 기기가 1번으로 등록됨)',
+  license: '정품 인증 정보 (수정 금지)',
+  pushKey: '푸시 알림 API Key (다른 사람에게 보여 주지 마세요)',
+  codes: '진로맵 이용권 코드 (수정 금지)'
+};
+
+/* ---------- 시트 도우미 ---------- */
+function ss_() { return SHEET_ID ? SpreadsheetApp.openById(SHEET_ID) : SpreadsheetApp.getActive(); }
+function sh_(name) {
+  const ss = ss_();
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    const h = SHEETS[name];
+    sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold').setBackground('#1f2a44').setFontColor('#ffffff');
+    sh.setFrozenRows(1);
+    if (name === '수강생') sh.getRange('B:B').setNumberFormat('@');
+  }
+  return sh;
+}
+function setup_() { Object.keys(SHEETS).forEach(sh_); }
+function getSet_(k, def) {
+  const v = sh_('설정').getDataRange().getValues();
+  for (let i = 1; i < v.length; i++) if (v[i][0] === k) {
+    const s = String(v[i][1] || '');
+    if (!s) return def;
+    try { return JSON.parse(s); } catch (e) { return s; }
+  }
+  return def;
+}
+function putSet_(k, val) {
+  const sh = sh_('설정'), v = sh.getDataRange().getValues();
+  const s = typeof val === 'string' ? val : JSON.stringify(val);
+  for (let i = 1; i < v.length; i++) if (v[i][0] === k) { sh.getRange(i + 1, 2).setValue(s); return; }
+  sh.appendRow([k, s, SET_HELP[k] || '']);
+}
+function log_(dev, act, detail) { sh_('기록').appendRow([new Date(), String(dev || '').slice(0, 8), act, String(detail || '').slice(0, 300)]); }
+function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function digits_(s) { return String(s || '').replace(/\D/g, ''); }
+function hash_(s) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)); }
+function fmt_(d) { return d instanceof Date ? Utilities.formatDate(d, 'Asia/Seoul', 'yyyy-MM-dd') : String(d || ''); }
+
+function putBig_(sh, row, col, str) {
+  const parts = [];
+  for (let i = 0; i < str.length; i += CHUNK) parts.push(str.slice(i, i + CHUNK));
+  const last = sh.getLastColumn();
+  if (last >= col) sh.getRange(row, col, 1, last - col + 1).clearContent();
+  if (parts.length) sh.getRange(row, col, 1, parts.length).setNumberFormat('@').setValues([parts]);
+}
+function getBig_(sh, row, col) {
+  const last = sh.getLastColumn();
+  if (last < col || sh.getLastRow() < row) return '';
+  return sh.getRange(row, col, 1, last - col + 1).getValues()[0].map(String).join('');
+}
+function getCfg_() {
+  const s = getBig_(sh_('앱설정'), 2, 1);
+  if (!s) return {};
+  try { return JSON.parse(s); } catch (e) { return {}; }
+}
+function putCfg_(c) { putBig_(sh_('앱설정'), 2, 1, JSON.stringify(c)); }
+
+/* ---------- 학생 화면 (누구나) ---------- */
+function doGet(e) {
+  const p = (e && e.parameter) || {};
+  try {
+    if (p.a === 'ping') return out_({ ok: true, app: APP });
+    if (p.a === 'cfg') return out_(cfg_(String(p.s || '')));
+    if (p.a === 'me') return out_(me_(digits_(p.p)));
+    if (p.a === 'notice') return out_(notice_());
+    if (p.a === 'abs') return out_(absent_(digits_(p.p), String(p.c || ''), String(p.d || ''), String(p.r || '')));
+    return out_({ ok: false, e: 'no' });
+  } catch (err) { return out_({ ok: false, e: 'srv' }); }
+}
+
+function licOk_(origin) {
+  const L = getSet_('license', null);
+  if (!L || !L.ok) return false;
+  if (origin && L.origin && origin !== L.origin) return false;
+  const now = Date.now();
+  if (!L.checked || now - L.checked > 7 * 864e5) {
+    try {
+      const r = JSON.parse(UrlFetchApp.fetch(LICENSE_API + '?a=chk&o=' + encodeURIComponent(L.order) + '&s=' + encodeURIComponent(L.origin), { muteHttpExceptions: true }).getContentText());
+      if (r && r.ok) { L.checked = now; putSet_('license', L); }
+      else if (r && r.e && r.e !== 'srv') { L.ok = false; putSet_('license', L); return false; }
+    } catch (e) { if (now - (L.checked || 0) > 30 * 864e5) return false; }
+  }
+  return true;
+}
+
+function cfg_(origin) {
+  const lic = licOk_(origin);
+  if (!lic) return { ok: true, lic: false };
+  return { ok: true, lic: true, cfg: getCfg_() };
+}
+
+function me_(phone) {
+  if (phone.length !== 11) return { ok: false, e: 'no' };
+  const v = sh_('수강생').getDataRange().getValues(), list = [];
+  let name = '', kind = '';
+  for (let i = 1; i < v.length; i++) {
+    if (digits_(v[i][1]) !== phone) continue;
+    name = name || String(v[i][0]); kind = kind || String(v[i][7] || '');
+    list.push({ cls: String(v[i][2]), day: String(v[i][3]), time: String(v[i][4]), start: fmt_(v[i][5]), end: fmt_(v[i][6]), kind: String(v[i][7] || '') });
+  }
+  if (!list.length) return { ok: false, e: 'no' };
+  const a = sh_('결석').getDataRange().getValues(), abs = [];
+  for (let i = 1; i < a.length; i++) if (digits_(a[i][2]) === phone) abs.push({ cls: String(a[i][3]), day: fmt_(a[i][4]), ok: !!a[i][6] });
+  return { ok: true, name: name, kind: kind, list: list, abs: abs.slice(-20) };
+}
+
+function absent_(phone, cls, day, reason) {
+  const m = me_(phone);
+  if (!m.ok) return m;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return { ok: false, e: 'day' };
+  const a = sh_('결석').getDataRange().getValues();
+  for (let i = 1; i < a.length; i++) if (digits_(a[i][2]) === phone && String(a[i][3]) === cls && fmt_(a[i][4]) === day) return { ok: true, dup: true };
+  sh_('결석').appendRow([new Date(), m.name, "'" + phone, cls, day, reason.slice(0, 100), '']);
+  return { ok: true };
+}
+
+function notice_() {
+  const v = sh_('공지').getDataRange().getValues(), L = [];
+  for (let i = v.length - 1; i >= 1 && L.length < 50; i--) L.push({ id: Number(v[i][0]) || i, date: fmt_(v[i][1]), title: String(v[i][2]), body: String(v[i][3]), to: String(v[i][4] || '모두') });
+  return { ok: true, list: L };
+}
+
+/* ---------- 관리 화면 (비밀번호 + 등록 기기) ---------- */
+function doPost(e) {
+  let b = {};
+  try { b = JSON.parse(e.postData.contents || '{}'); } catch (x) { return out_({ ok: false, e: 'bad' }); }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try { return out_(admin_(b)); }
+  catch (err) { return out_({ ok: false, e: 'srv', m: String(err).slice(0, 120) }); }
+  finally { lock.releaseLock(); }
+}
+
+function admin_(b) {
+  const dev = String(b.dev || '');
+  if (dev.length < 8) return { ok: false, e: 'dev' };
+  setup_();
+  if (b.a === 'lic') {             // 정품 인증 상태 (로그인 전)
+    const L = getSet_('license', null);
+    return { ok: true, lic: !!(L && L.ok && (!b.s || b.s === L.origin)), order: L && L.ok ? L.order : '', first: !getSet_('adminHash', '') };
+  }
+  if (b.a === 'activate') return activate_(String(b.order || '').replace(/\D/g, ''), String(b.s || ''), String(b.name || ''), dev);
+  if (b.a === 'login') return login_(String(b.pw || ''), dev, String(b.pair || ''), String(b.s || ''));
+  // 이하 로그인 필요
+  const t = CacheService.getScriptCache().get('tok_' + dev);
+  if (!t || t !== String(b.tok || '')) return { ok: false, e: 'auth' };
+  const L = getSet_('license', null);
+  if (!L || !L.ok || (b.s && b.s !== L.origin)) return { ok: false, e: 'lic' };
+  switch (b.a) {
+    case 'get': return { ok: true, cfg: getCfg_(), devices: getSet_('devices', []).map(d => ({ id: d.id.slice(0, 6), name: d.name, at: d.at, me: d.id === dev })), sheet: ss_().getUrl(), push: !!getSet_('pushKey', ''), order: L.order };
+    case 'save': return save_(b.cfg, dev);
+    case 'history': {
+      const sh = sh_('버전'), n = sh.getLastRow(), L2 = [];
+      const v = n > 1 ? sh.getRange(2, 1, n - 1, 2).getValues() : [];
+      for (let i = v.length - 1; i >= 0; i--) L2.push({ row: i + 2, at: Utilities.formatDate(new Date(v[i][0]), 'Asia/Seoul', 'MM-dd HH:mm'), dev: String(v[i][1]) });
+      return { ok: true, list: L2 };
+    }
+    case 'rollback': {
+      const r = Number(b.row), sh = sh_('버전');
+      if (!(r >= 2 && r <= sh.getLastRow())) return { ok: false, e: 'no' };
+      const c = JSON.parse(getBig_(sh, r, 3));
+      return save_(c, dev, '되돌리기');
+    }
+    case 'pair': {                 // 2번 기기 등록용 6자리 번호
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      CacheService.getScriptCache().put('pair', code, 600);
+      log_(dev, '기기 추가 번호 발급', '10분 유효');
+      return { ok: true, code: code };
+    }
+    case 'devdel': {
+      const D = getSet_('devices', []).filter(d => d.id.slice(0, 6) !== String(b.id) || d.id === dev);
+      putSet_('devices', D); log_(dev, '기기 삭제', b.id);
+      return { ok: true };
+    }
+    case 'notice': return noticeAdd_(b, dev);
+    case 'ndel': {
+      const sh = sh_('공지'), v = sh.getDataRange().getValues();
+      for (let i = v.length - 1; i >= 1; i--) if (Number(v[i][0]) === Number(b.id)) { sh.deleteRow(i + 1); log_(dev, '공지 삭제', b.id); return { ok: true }; }
+      return { ok: false, e: 'no' };
+    }
+    case 'abslist': {
+      const v = sh_('결석').getDataRange().getValues(), L3 = [];
+      for (let i = v.length - 1; i >= 1 && L3.length < 60; i--) L3.push({ row: i + 1, at: Utilities.formatDate(new Date(v[i][0]), 'Asia/Seoul', 'MM-dd HH:mm'), name: String(v[i][1]), cls: String(v[i][3]), day: fmt_(v[i][4]), why: String(v[i][5]), ok: !!v[i][6] });
+      return { ok: true, list: L3 };
+    }
+    case 'absok': { sh_('결석').getRange(Number(b.row), 7).setValue('확인'); return { ok: true }; }
+    case 'setpush': {
+      const c = getCfg_(); c.push = { appId: String(b.appId || '').trim() };
+      putCfg_(c); if (b.key) putSet_('pushKey', String(b.key).trim());
+      log_(dev, '푸시 설정', c.push.appId ? '연결' : '해제');
+      return { ok: true };
+    }
+    case 'codes': return codes_(b, dev);
+    case 'log': {
+      const v = sh_('기록').getDataRange().getValues(), L4 = [];
+      for (let i = v.length - 1; i >= 1 && L4.length < 40; i--) L4.push([Utilities.formatDate(new Date(v[i][0]), 'Asia/Seoul', 'MM-dd HH:mm'), v[i][1], v[i][2], v[i][3]]);
+      return { ok: true, list: L4 };
+    }
+  }
+  return { ok: false, e: 'no' };
+}
+
+function activate_(order, origin, name, dev) {
+  if (order.length < 8) return { ok: false, e: 'order' };
+  if (!/^(https:\/\/[^/]+|http:\/\/localhost(:\d+)?)$/.test(origin)) return { ok: false, e: 'origin' };
+  let r;
+  try {
+    r = JSON.parse(UrlFetchApp.fetch(LICENSE_API + '?a=act&o=' + order + '&s=' + encodeURIComponent(origin) + '&n=' + encodeURIComponent(name.slice(0, 40)), { muteHttpExceptions: true }).getContentText());
+  } catch (e) { return { ok: false, e: 'net' }; }
+  if (!r || !r.ok) return { ok: false, e: (r && r.e) || 'order' };
+  putSet_('license', { ok: true, order: order, origin: origin, at: Date.now(), checked: Date.now() });
+  if (r.codes && r.codes.length) {
+    const old = getSet_('codes', []);
+    if (!old.length) putSet_('codes', r.codes.map(c => ({ c: c, to: '', at: '' })));
+  }
+  log_(dev, '정품 인증', origin);
+  return { ok: true };
+}
+
+function login_(pw, dev, pair, origin) {
+  if (pw.length < 4) return { ok: false, e: 'pw' };
+  const L = getSet_('license', null);
+  if (!L || !L.ok || (origin && origin !== L.origin)) return { ok: false, e: 'lic' };
+  let H = getSet_('adminHash', ''), D = getSet_('devices', []);
+  const salt = L.order;
+  if (!H) { putSet_('adminHash', hash_(salt + '|' + pw)); H = hash_(salt + '|' + pw); D = []; log_(dev, '비밀번호 설정', ''); }
+  else if (H !== hash_(salt + '|' + pw)) { log_(dev, '로그인 실패', '비밀번호 틀림'); return { ok: false, e: 'pw' }; }
+  if (!D.length) { D = [{ id: dev, name: '1번 기기', at: fmt_(new Date()) }]; putSet_('devices', D); log_(dev, '기기 등록', '1번 기기'); }
+  else if (!D.some(d => d.id === dev)) {
+    const want = CacheService.getScriptCache().get('pair');
+    if (!pair) return { ok: false, e: 'newdev' };
+    if (!want || pair !== want) return { ok: false, e: 'pair' };
+    if (D.length >= 2) return { ok: false, e: 'full' };
+    D.push({ id: dev, name: '2번 기기', at: fmt_(new Date()) }); putSet_('devices', D);
+    CacheService.getScriptCache().remove('pair'); log_(dev, '기기 등록', '2번 기기');
+  }
+  const tok = Utilities.getUuid();
+  CacheService.getScriptCache().put('tok_' + dev, tok, 21600);
+  log_(dev, '로그인', '');
+  return { ok: true, tok: tok };
+}
+
+function save_(c, dev, why) {
+  if (!c || typeof c !== 'object') return { ok: false, e: 'bad' };
+  const old = getCfg_();
+  c.push = old.push || c.push;           // 푸시 설정은 별도 메뉴에서만 바꿈
+  const s = JSON.stringify(c);
+  if (s.length > MAX_CFG) return { ok: false, e: 'big' };
+  putCfg_(c);
+  const vs = sh_('버전');
+  vs.appendRow([new Date(), dev.slice(0, 8)]);
+  putBig_(vs, vs.getLastRow(), 3, s);
+  if (vs.getLastRow() > KEEP_VER + 1) vs.deleteRows(2, vs.getLastRow() - KEEP_VER - 1);
+  log_(dev, why || '저장', (c.name || '') + ' / 기능 ' + Object.keys(c.on || {}).filter(k => c.on[k]).length + '개');
+  return { ok: true };
+}
+
+function noticeAdd_(b, dev) {
+  const title = String(b.title || '').slice(0, 80), body = String(b.body || '').slice(0, 2000), to = b.to === '수강생' ? '수강생' : '모두';
+  if (!title) return { ok: false, e: 'title' };
+  const sh = sh_('공지'), id = Math.max(0, ...sh.getRange(1, 1, sh.getLastRow(), 1).getValues().map(r => Number(r[0]) || 0)) + 1;
+  sh.appendRow([id, new Date(), title, body, to]);
+  log_(dev, '공지 등록', title);
+  let pushed = null;
+  if (b.push) pushed = push_(title, body, to, id);
+  return { ok: true, id: id, pushed: pushed };
+}
+
+function push_(title, body, to, id) {
+  const c = getCfg_(), key = getSet_('pushKey', '');
+  if (!c.push || !c.push.appId || !key) return { ok: false, e: 'nopush' };
+  const payload = { app_id: c.push.appId, headings: { ko: title, en: title }, contents: { ko: body.slice(0, 120) || title, en: body.slice(0, 120) || title }, url: c.site ? c.site + '#notice-' + id : undefined };
+  if (to === '수강생') payload.filters = [{ field: 'tag', key: 'stu', relation: '=', value: '1' }];
+  else payload.included_segments = ['Total Subscriptions'];
+  try {
+    const res = UrlFetchApp.fetch('https://api.onesignal.com/notifications', { method: 'post', contentType: 'application/json', headers: { Authorization: 'Key ' + key }, payload: JSON.stringify(payload), muteHttpExceptions: true });
+    const j = JSON.parse(res.getContentText() || '{}');
+    return { ok: res.getResponseCode() < 300 && !j.errors, n: j.recipients || 0, m: j.errors ? String(j.errors).slice(0, 100) : '' };
+  } catch (e) { return { ok: false, e: 'net' }; }
+}
+
+function codes_(b, dev) {
+  const C = getSet_('codes', []);
+  if (b.give) {                     // 다음 미전달 코드 하나 꺼내기
+    const x = C.find(k => !k.to);
+    if (!x) return { ok: false, e: 'empty' };
+    x.to = String(b.give).slice(0, 30); x.at = fmt_(new Date());
+    putSet_('codes', C); log_(dev, '진로맵 이용권 전달', x.to);
+    return { ok: true, code: x.c, left: C.filter(k => !k.to).length };
+  }
+  let stat = {};
+  if (b.stat) {
+    try {
+      const L = getSet_('license', {});
+      const r = JSON.parse(UrlFetchApp.fetch(LICENSE_API + '?a=cst&o=' + L.order + '&s=' + encodeURIComponent(L.origin), { muteHttpExceptions: true }).getContentText());
+      if (r && r.ok) stat = r.st || {};
+    } catch (e) {}
+  }
+  return { ok: true, list: C.map(k => ({ c: k.c, to: k.to, at: k.at, st: stat[k.c] || '' })), left: C.filter(k => !k.to).length };
+}
+
+/* ---------- 시트 메뉴 ---------- */
+function onOpen() {
+  setup_();
+  SpreadsheetApp.getUi().createMenu('학원장앱')
+    .addItem('관리자 비밀번호 초기화', 'resetPw')
+    .addItem('관리 기기 초기화', 'resetDev')
+    .addToUi();
+}
+function ui_() { try { return SpreadsheetApp.getUi(); } catch (e) { return null; } }
+function resetPw() {
+  const ui = ui_();
+  if (!ui || ui.alert('관리자 비밀번호를 지울까요? 다음에 관리 화면에 들어갈 때 새 비밀번호를 정합니다.', ui.ButtonSet.OK_CANCEL) === ui.Button.OK) { putSet_('adminHash', ''); log_('sheet', '비밀번호 초기화', ''); }
+}
+function resetDev() {
+  const ui = ui_();
+  if (!ui || ui.alert('등록된 관리 기기를 모두 지울까요? 다음에 관리 화면에 들어가는 기기가 1번 기기로 등록됩니다.', ui.ButtonSet.OK_CANCEL) === ui.Button.OK) { putSet_('devices', []); log_('sheet', '기기 초기화', ''); }
+}
