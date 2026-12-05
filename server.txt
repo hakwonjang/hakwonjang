@@ -13,7 +13,11 @@ const SHEETS = {
   '설정': ['항목', '값', '설명'],
   '기록': ['일시', '기기', '작업', '내용'],
   '버전': ['일시', '기기', '설정 (여러 칸에 나눠 저장)'],
-  '앱설정': ['앱 화면 설정 (관리 화면에서만 고치세요. 직접 수정 금지)']
+  '앱설정': ['앱 화면 설정 (관리 화면에서만 고치세요. 직접 수정 금지)'],
+  '체험신청': ['접수 일시', '이름', '휴대폰', '과목', '시간대', '희망 날짜', '상태', '메모'],
+  '휴학': ['접수 일시', '이름', '휴대폰', '종류', '휴학 시작일', '복학 예정일', '대상 수업', '상태', '처리일', '메모'],
+  '강사': ['이름', '휴대폰', '메모'],
+  '방문': ['날짜', '기기', '앱 설치', '수강생']
 };
 const CHUNK = 40000, MAX_CFG = 1500000, KEEP_VER = 10;
 const SET_HELP = {
@@ -34,7 +38,7 @@ function sh_(name) {
     const h = SHEETS[name];
     sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold').setBackground('#1f2a44').setFontColor('#ffffff');
     sh.setFrozenRows(1);
-    if (name === '수강생') sh.getRange('B:B').setNumberFormat('@');
+    if (name === '수강생' || name === '강사') sh.getRange('B:B').setNumberFormat('@');
   }
   return sh;
 }
@@ -58,6 +62,10 @@ function log_(dev, act, detail) { sh_('기록').appendRow([new Date(), String(de
 function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
 function digits_(s) { return String(s || '').replace(/\D/g, ''); }
 function hash_(s) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)); }
+function phHash_(p) { return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, p + '|hj', Utilities.Charset.UTF_8).map(b => ('0' + (b & 255).toString(16)).slice(-2)).join('').slice(0, 16); }
+function day_(s) { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '')); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; }
+function addDays_(s, n) { const d = day_(s); if (!d) return ''; d.setDate(d.getDate() + n); return fmt_(d); }
+function today_() { return fmt_(new Date()); }
 function fmt_(d) { return d instanceof Date ? Utilities.formatDate(d, 'Asia/Seoul', 'yyyy-MM-dd') : String(d || ''); }
 
 function putBig_(sh, row, col, str) {
@@ -88,6 +96,9 @@ function doGet(e) {
     if (p.a === 'me') return out_(me_(digits_(p.p)));
     if (p.a === 'notice') return out_(notice_());
     if (p.a === 'abs') return out_(absent_(digits_(p.p), String(p.c || ''), String(p.d || ''), String(p.r || '')));
+    if (p.a === 'lead') return out_(lead_(p));
+    if (p.a === 'hk') return out_(hkReq_(digits_(p.p), String(p.k || ''), String(p.s || ''), String(p.c || '')));
+    if (p.a === 'hit') return out_(hit_(p));
     return out_({ ok: false, e: 'no' });
   } catch (err) { return out_({ ok: false, e: 'srv' }); }
 }
@@ -110,9 +121,15 @@ function licOk_(origin) {
 function cfg_(origin) {
   const lic = licOk_(origin);
   if (!lic) return { ok: true, lic: false };
+  try { daily_(); } catch (e) {}
   return { ok: true, lic: true, cfg: getCfg_() };
 }
 
+function staff_(phone) {
+  const v = sh_('강사').getDataRange().getValues();
+  for (let i = 1; i < v.length; i++) if (digits_(v[i][1]) === phone && phone.length === 11) return String(v[i][0] || '선생님');
+  return '';
+}
 function me_(phone) {
   if (phone.length !== 11) return { ok: false, e: 'no' };
   const v = sh_('수강생').getDataRange().getValues(), list = [];
@@ -122,10 +139,120 @@ function me_(phone) {
     name = name || String(v[i][0]); kind = kind || String(v[i][7] || '');
     list.push({ cls: String(v[i][2]), day: String(v[i][3]), time: String(v[i][4]), start: fmt_(v[i][5]), end: fmt_(v[i][6]), kind: String(v[i][7] || '') });
   }
-  if (!list.length) return { ok: false, e: 'no' };
+  const st = staff_(phone);
+  if (!list.length && !st) return { ok: false, e: 'no' };
+  if (st && !list.length) return { ok: true, staff: true, name: st, list: [], abs: [] };
   const a = sh_('결석').getDataRange().getValues(), abs = [];
   for (let i = 1; i < a.length; i++) if (digits_(a[i][2]) === phone) abs.push({ cls: String(a[i][3]), day: fmt_(a[i][4]), ok: !!a[i][6] });
-  return { ok: true, name: name, kind: kind, list: list, abs: abs.slice(-20) };
+  const code = (getSet_('codes', []).find(k => k.ph === phone) || {}).c || '';
+  return { ok: true, name: name, kind: kind, list: list, abs: abs.slice(-100), code: code, hk: hkState_(phone), staff: !!st };
+}
+
+/* ---------- 무료 체험 신청 ---------- */
+function lead_(p) {
+  const c = getCfg_(), T = c.trial || {};
+  if (!c.on || c.on.trial !== true) return { ok: false, e: 'off' };
+  const name = String(p.n || '').trim().slice(0, 20), phone = digits_(p.p);
+  if (!name || !/^01\d{8,9}$/.test(phone)) return { ok: false, e: 'bad' };
+  const sh = sh_('체험신청'), v = sh.getDataRange().getValues();
+  if (T.once !== false) for (let i = 1; i < v.length; i++) if (digits_(v[i][2]) === phone) return { ok: true, dup: true };
+  sh.appendRow([new Date(), name, "'" + phone, String(p.s || '').slice(0, 30), String(p.t || '').slice(0, 30), String(p.d || '').slice(0, 20), '신청', String(p.f || '').slice(0, 30)]);
+  const mail = String(T.mail || '').trim();
+  if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mail)) {
+    try { MailApp.sendEmail(mail, '[' + (c.name || '학원') + '] 무료 체험 신청 - ' + name, name + ' / ' + phone + '\n과목: ' + (p.s || '') + '\n시간대: ' + (p.t || '') + '\n희망 날짜: ' + (p.d || '') + '\n\n관리 화면 [무료 체험]에서 확인하세요.'); } catch (e) {}
+  }
+  return { ok: true };
+}
+
+/* ---------- 휴학 · 복학 ---------- */
+function hkRows_(phone) {
+  const v = sh_('휴학').getDataRange().getValues(), L = [];
+  for (let i = 1; i < v.length; i++) if (digits_(v[i][2]) === phone) L.push({ row: i + 1, at: v[i][0], kind: String(v[i][3]), start: fmt_(v[i][4]), until: fmt_(v[i][5]), cls: String(v[i][6] || ''), st: String(v[i][7] || ''), done: fmt_(v[i][8]) });
+  return L;
+}
+function hkState_(phone) {
+  let S = { s: 'none' };
+  hkRows_(phone).forEach(r => {
+    if (r.kind === '휴학') {
+      if (r.st === '확정') S = { s: 'on', start: r.start, until: r.until, cls: r.cls, ext: false, base: r.until };
+      else if (r.st === '반려') S = { s: 'none', rej: '휴학' };
+      else S = { s: 'wait', start: r.start, until: r.until, cls: r.cls };
+    } else if (r.kind === '연장' && (S.s === 'on' || S.s === 'extwait')) {
+      if (r.st === '확정') S = Object.assign({}, S, { s: 'on', until: r.until, ext: true });
+      else if (r.st === '반려') S = Object.assign({}, S, { s: 'on', rej: '연장' });
+      else S = Object.assign({}, S, { s: 'extwait', newUntil: r.until });
+    } else if (r.kind === '복학' && (S.s === 'on' || S.s === 'backwait')) {
+      if (r.st === '확정') S = { s: 'back', cls: r.cls, done: r.done };
+      else if (r.st === '반려') S = Object.assign({}, S, { s: 'on', rej: '복학' });
+      else S = Object.assign({}, S, { s: 'backwait', back: r.cls });
+    }
+  });
+  if (S.s === 'back' && S.done && addDays_(S.done, 14) < today_()) S = { s: 'none' };
+  return S;
+}
+function hkRule_() { const h = (getCfg_().hk) || {}; return { min: Math.max(0, Number(h.minMonths) || 0), ext: h.extend !== false }; }
+function hkReq_(phone, kind, start, cls) {
+  const c = getCfg_();
+  if (!c.on || c.on.hk !== true) return { ok: false, e: 'off' };
+  const m = me_(phone); if (!m.ok || m.staff && !m.list.length) return { ok: false, e: 'no' };
+  const S = hkState_(phone), R = hkRule_();
+  if (kind === '휴학') {
+    if (S.s !== 'none' && S.s !== 'back') return { ok: false, e: 'state' };
+    if (!day_(start) || start < today_()) return { ok: false, e: 'day' };
+    const L = m.list.filter(x => day_(x.start) && day_(x.end) && x.end >= start);
+    const days = L.map(x => Math.round((day_(x.end) - day_(x.start)) / 864e5));
+    const ok = days.some(d => d > R.min * 30);
+    if (!L.length || !ok) return { ok: false, e: 'rule' };
+    const until = addDays_(start, Math.max.apply(null, days));
+    sh_('휴학').appendRow([new Date(), m.name, "'" + phone, '휴학', start, until, L.map(x => x.cls).join(', '), '확인 중', '', '']);
+    return { ok: true, until: until };
+  }
+  if (kind === '연장') {
+    if (S.s !== 'on' || !R.ext || S.ext) return { ok: false, e: 'state' };
+    const len = Math.round((day_(S.base) - day_(S.start)) / 864e5);
+    const nu = addDays_(S.until, len);
+    sh_('휴학').appendRow([new Date(), m.name, "'" + phone, '연장', S.start, nu, S.cls, '확인 중', '', '']);
+    return { ok: true, until: nu };
+  }
+  if (kind === '복학') {
+    if (S.s !== 'on') return { ok: false, e: 'state' };
+    sh_('휴학').appendRow([new Date(), m.name, "'" + phone, '복학', S.start, S.until, String(cls || S.cls).slice(0, 300), '확인 중', '', '']);
+    return { ok: true };
+  }
+  return { ok: false, e: 'no' };
+}
+
+/* ---------- 방문 통계 (기기 수만, 개인정보 없음) ---------- */
+function hit_(p) {
+  const d = String(p.d || '').replace(/[^\w]/g, '').slice(0, 12);
+  if (d.length < 6) return { ok: false };
+  const k = 'hit_' + today_() + d, ca = CacheService.getScriptCache();
+  if (ca.get(k)) return { ok: true };
+  ca.put(k, '1', 21600);
+  sh_('방문').appendRow([today_(), d, p.i === '1' ? 1 : 0, p.s === '1' ? 1 : 0]);
+  return { ok: true };
+}
+
+/* ---------- 하루 한 번 자동 점검 (복학 2주 전 알림, 오래된 방문 기록 정리) ---------- */
+function daily_() {
+  const P = PropertiesService.getScriptProperties(), t = today_();
+  if (P.getProperty('daily') === t) return;
+  P.setProperty('daily', t);
+  const c = getCfg_();
+  if (c.on && c.on.hk === true) {
+    const v = sh_('휴학').getDataRange().getValues(), seen = {};
+    for (let i = 1; i < v.length; i++) seen[digits_(v[i][2])] = 1;
+    Object.keys(seen).forEach(ph => {
+      const S = hkState_(ph);
+      if (S.s === 'on' && addDays_(t, 14) === S.until) pushTo_(ph, '곧 복학할 시기예요', S.until + '에 휴학이 끝나요. 앱에서 복학 신청을 해 주세요.', 'my');
+    });
+  }
+  const sh = sh_('방문'), n = sh.getLastRow();
+  if (n > 1) {
+    const cut = addDays_(t, -90), d = sh.getRange(2, 1, n - 1, 1).getValues();
+    let k = 0; while (k < d.length && fmt_(d[k][0]) < cut) k++;
+    if (k) sh.deleteRows(2, k);
+  }
 }
 
 function absent_(phone, cls, day, reason) {
@@ -215,6 +342,23 @@ function admin_(b) {
       return { ok: true };
     }
     case 'codes': return codes_(b, dev);
+    case 'trials': {
+      const v = sh_('체험신청').getDataRange().getValues(), L5 = [];
+      for (let i = v.length - 1; i >= 1 && L5.length < 80; i--) L5.push({ row: i + 1, at: Utilities.formatDate(new Date(v[i][0]), 'Asia/Seoul', 'MM-dd HH:mm'), name: String(v[i][1]), phone: digits_(v[i][2]), sub: String(v[i][3]), time: String(v[i][4]), day: String(v[i][5]), st: String(v[i][6] || '신청') });
+      return { ok: true, list: L5 };
+    }
+    case 'trialst': {
+      const st = ['신청', '확정', '완료', '취소'].indexOf(String(b.st)) >= 0 ? String(b.st) : '신청';
+      sh_('체험신청').getRange(Number(b.row), 7).setValue(st); log_(dev, '체험 신청 상태', st);
+      return { ok: true };
+    }
+    case 'hklist': {
+      const v = sh_('휴학').getDataRange().getValues(), L6 = [];
+      for (let i = v.length - 1; i >= 1 && L6.length < 80; i--) L6.push({ row: i + 1, at: Utilities.formatDate(new Date(v[i][0]), 'Asia/Seoul', 'MM-dd HH:mm'), name: String(v[i][1]), phone: digits_(v[i][2]), kind: String(v[i][3]), start: fmt_(v[i][4]), until: fmt_(v[i][5]), cls: String(v[i][6]), st: String(v[i][7] || '') });
+      return { ok: true, list: L6 };
+    }
+    case 'hkset': return hkSet_(Number(b.row), !!b.yes, dev);
+    case 'stats': return stats_();
     case 'log': {
       const v = sh_('기록').getDataRange().getValues(), L4 = [];
       for (let i = v.length - 1; i >= 1 && L4.length < 40; i--) L4.push([Utilities.formatDate(new Date(v[i][0]), 'Asia/Seoul', 'MM-dd HH:mm'), v[i][1], v[i][2], v[i][3]]);
@@ -293,7 +437,7 @@ function noticeAdd_(b, dev) {
 function push_(title, body, to, id) {
   const c = getCfg_(), key = getSet_('pushKey', '');
   if (!c.push || !c.push.appId || !key) return { ok: false, e: 'nopush' };
-  const payload = { app_id: c.push.appId, headings: { ko: title, en: title }, contents: { ko: body.slice(0, 120) || title, en: body.slice(0, 120) || title }, url: c.site ? c.site + '#notice-' + id : undefined };
+  const payload = { app_id: c.push.appId, headings: { ko: title, en: title }, contents: { ko: body.slice(0, 120) || title, en: body.slice(0, 120) || title }, url: (getSet_('license', {}) || {}).origin ? getSet_('license', {}).origin + '/#notice-' + id : undefined };
   if (to === '수강생') payload.filters = [{ field: 'tag', key: 'stu', relation: '=', value: '1' }];
   else payload.included_segments = ['Total Subscriptions'];
   try {
@@ -303,12 +447,56 @@ function push_(title, body, to, id) {
   } catch (e) { return { ok: false, e: 'net' }; }
 }
 
+function hkSet_(row, yes, dev) {
+  const sh = sh_('휴학');
+  if (!(row >= 2 && row <= sh.getLastRow())) return { ok: false, e: 'no' };
+  const r = sh.getRange(row, 1, 1, 10).getValues()[0];
+  if (String(r[7]) !== '확인 중') return { ok: false, e: 'done' };
+  const kind = String(r[3]), ph = digits_(r[2]), until = fmt_(r[5]);
+  sh.getRange(row, 8, 1, 2).setValues([[yes ? '확정' : '반려', new Date()]]);
+  if (yes && (kind === '휴학' || kind === '복학')) {
+    const set = String(r[6]).split(',').map(x => x.trim()).filter(Boolean), s2 = sh_('수강생'), v = s2.getDataRange().getValues();
+    for (let i = 1; i < v.length; i++) if (digits_(v[i][1]) === ph && (!set.length || set.indexOf(String(v[i][2]).trim()) >= 0)) {
+      s2.getRange(i + 1, 8).setValue(kind === '휴학' ? '휴학' : '복학');
+      if (kind === '복학') s2.getRange(i + 1, 9).setValue('복학 ' + today_() + ' · 새 일정(요일·시간·시작일·종료일)을 적어 주세요');
+    }
+  }
+  const msg = { '휴학': ['휴학이 확정됐어요', '복학 예정일은 ' + until + '이에요. 복학 2주 전에 알려 드릴게요.'], '연장': ['휴학 연장이 확정됐어요', '새 복학 예정일은 ' + until + '이에요.'], '복학': ['복학이 확정됐어요', '다시 만나서 반가워요! 앱에서 수업 일정을 확인해 주세요.'] }[kind];
+  if (msg) pushTo_(ph, yes ? msg[0] : kind + ' 신청을 확인했어요', yes ? msg[1] : '학원으로 연락 주시면 자세히 안내해 드릴게요.', 'my');
+  log_(dev, kind + (yes ? ' 확정' : ' 반려'), String(r[1]));
+  return { ok: true };
+}
+
+function stats_() {
+  const v = sh_('방문').getDataRange().getValues(), D = {}, inst = {}, stu = {};
+  const cut = addDays_(today_(), -30);
+  for (let i = 1; i < v.length; i++) {
+    const d = fmt_(v[i][0]), id = String(v[i][1]);
+    (D[d] = D[d] || { n: 0, i: 0, s: 0 }); D[d].n++; if (v[i][2] == 1) D[d].i++; if (v[i][3] == 1) D[d].s++;
+    if (d >= cut) { if (v[i][2] == 1) inst[id] = 1; if (v[i][3] == 1) stu[id] = 1; }
+  }
+  const days = Object.keys(D).sort().reverse().slice(0, 14).map(d => ({ d: d, n: D[d].n, i: D[d].i, s: D[d].s }));
+  return { ok: true, days: days, inst: Object.keys(inst).length, stu: Object.keys(stu).length };
+}
+
+function pushTo_(phone, title, body, hash) {
+  const c = getCfg_(), key = getSet_('pushKey', '');
+  if (!c.push || !c.push.appId || !key) return { ok: false, e: 'nopush' };
+  const payload = { app_id: c.push.appId, headings: { ko: title, en: title }, contents: { ko: body, en: body }, filters: [{ field: 'tag', key: 'ph', relation: '=', value: phHash_(phone) }] };
+  const L = getSet_('license', {}); if (L && L.origin) payload.url = L.origin + '/#' + (hash || 'my');
+  try {
+    const res = UrlFetchApp.fetch('https://api.onesignal.com/notifications', { method: 'post', contentType: 'application/json', headers: { Authorization: 'Key ' + key }, payload: JSON.stringify(payload), muteHttpExceptions: true });
+    return { ok: res.getResponseCode() < 300 };
+  } catch (e) { return { ok: false, e: 'net' }; }
+}
+
 function codes_(b, dev) {
   const C = getSet_('codes', []);
   if (b.give) {                     // 다음 미전달 코드 하나 꺼내기
     const x = C.find(k => !k.to);
     if (!x) return { ok: false, e: 'empty' };
     x.to = String(b.give).slice(0, 30); x.at = fmt_(new Date());
+    const ph = digits_(b.ph); if (ph.length === 11) x.ph = ph;
     putSet_('codes', C); log_(dev, '진로맵 이용권 전달', x.to);
     return { ok: true, code: x.c, left: C.filter(k => !k.to).length };
   }
@@ -320,7 +508,7 @@ function codes_(b, dev) {
       if (r && r.ok) stat = r.st || {};
     } catch (e) {}
   }
-  return { ok: true, list: C.map(k => ({ c: k.c, to: k.to, at: k.at, st: stat[k.c] || '' })), left: C.filter(k => !k.to).length };
+  return { ok: true, list: C.map(k => ({ c: k.c, to: k.to, at: k.at, ph: k.ph ? '****' + k.ph.slice(-4) : '', st: stat[k.c] || '' })), left: C.filter(k => !k.to).length };
 }
 
 /* ---------- 시트 메뉴 ---------- */
